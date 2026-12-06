@@ -18,6 +18,8 @@ inline constexpr std::string_view k_vae_fp16_file = "minimax_h3_video_vae_fp16.s
 inline constexpr std::string_view k_vae_int8_file = "minimax_h3_video_vae_int8_convrot.safetensors";
 inline constexpr std::string_view k_ostris_image_vae_file = "ostris_h3_image_vae_fp16.safetensors";
 inline constexpr std::string_view k_minimax_image_vae_file = "minimax_h3_image_vae_fp16.safetensors";
+inline constexpr std::string_view k_text_int8_file = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
+inline constexpr std::string_view k_text_nvfp4_file = "qwen3vl_32b_minimax_h3_nvfp4.safetensors";
 
 enum class PreviewMode : std::uint8_t { auto_, on, off };
 enum class WindowBlend : std::uint8_t { auto_, average, pin };
@@ -25,7 +27,7 @@ enum class WindowBlend : std::uint8_t { auto_, average, pin };
 struct Options {
   std::filesystem::path checkpoint;
   std::filesystem::path models;
-  std::filesystem::path text_encoder = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
+  std::filesystem::path text_encoder = k_text_int8_file;
   std::filesystem::path video_vae = k_vae_fp16_file;
   std::filesystem::path video_vae_decode = k_vae_int8_file;
   std::filesystem::path image_vae = "auto";
@@ -39,7 +41,7 @@ struct Options {
   bool is_cache = true;
   bool is_vae_encode_int8 = true;
   vae::DecodePrecision vae_decode_precision = vae::DecodePrecision::int8;
-  bool is_text_int4 = false;
+  text_encoder::WeightPrecision text_precision = text_encoder::WeightPrecision::int8;
   bool is_preload_codecs = false;
   std::size_t vram_budget = 0;
   int window_frames = 0;
@@ -62,6 +64,7 @@ struct Options {
   bool has_explicit_cfg = false;
   bool has_explicit_video_vae = false;
   bool has_explicit_image_vae = false;
+  bool has_explicit_text_encoder = false;
   bool has_explicit_megapixels = false;
   bool has_explicit_vram_budget = false;
   bool has_explicit_preload_codecs = false;

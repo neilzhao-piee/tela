@@ -1,14 +1,20 @@
 #include "models/qwen3vl/qwen3vl.h"
 
+#include "core/arena.h"
+#include "core/bump.h"
+#include "core/check.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/pinned_uploader.h"
 #include "core/parse.h"
 #include "core/perf.h"
+#include "kernels/linear/nvfp4_format.h"
 #include "models/common/quantize.h"
+#include "models/qwen3vl/kernels/qwen3vl_kernels.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -18,7 +24,9 @@
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace h3::text_encoder {
@@ -39,6 +47,33 @@ static_assert((q_heads * head_dim * hidden / 2) % k_align == 0 && (kv_heads * he
 static_assert((q_heads * head_dim * (hidden / k_w4_group) * 2) % k_align == 0 &&
               (kv_heads * head_dim * (hidden / k_w4_group) * 2) % k_align == 0 &&
               (std::size_t(ffn) * (hidden / k_w4_group) * 2) % k_align == 0);
+static_assert(qkv_rows % linear::nvfp4::k_mma_k == 0 && hidden % linear::nvfp4::k_mma_k == 0 &&
+              (q_heads * head_dim) % linear::nvfp4::k_mma_k == 0 && (2 * ffn) % linear::nvfp4::k_mma_k == 0 &&
+              ffn % linear::nvfp4::k_mma_k == 0);
+static_assert((std::size_t(qkv_rows) * (hidden / linear::nvfp4::k_block_elems)) % k_align == 0 &&
+              (std::size_t(hidden) * (q_heads * head_dim / linear::nvfp4::k_block_elems)) % k_align == 0 &&
+              (std::size_t(2 * ffn) * (hidden / linear::nvfp4::k_block_elems)) % k_align == 0 &&
+              (std::size_t(hidden) * (ffn / linear::nvfp4::k_block_elems)) % k_align == 0);
+
+constexpr std::array<std::string_view, 1> k_empty_root = {""};
+
+struct Nvfp4Proj {
+  const char* suffix;
+  int rows, cols;
+};
+
+constexpr Nvfp4Proj k_nvfp4_projs[4] = {
+    {"self_attn.qkv_proj", qkv_rows, hidden},
+    {"self_attn.o_proj", hidden, q_heads * head_dim},
+    {"mlp.gate_up_proj", 2 * ffn, hidden},
+    {"mlp.down_proj", hidden, ffn},
+};
+
+struct Nvfp4ScaleJob {
+  const std::byte* src_linear;
+  std::uint8_t* dst_packed;
+  int rows, cols;
+};
 
 struct Job {
   std::byte* to;
@@ -217,6 +252,60 @@ LayerW4 walk_layer_w4(Placer& at, int slot, const std::string& p, std::vector<W4
 
   walk_layer_tail(at, slot, p, l);
   return l;
+}
+
+LayerNvfp4 walk_layer_nvfp4(Placer& at, int slot, const std::string& p, int hadamard, bool scales_packed,
+                            std::vector<Nvfp4ScaleJob>* scale_jobs = nullptr) {
+  LayerNvfp4 l;
+  l.scales_packed = scales_packed;
+  linear::Weight* dsts[4] = {&l.qkv, &l.o, &l.gate_up, &l.down};
+  for (int i = 0; i < 4; ++i) {
+    const Nvfp4Proj& pr = k_nvfp4_projs[i];
+    const std::string base = p + pr.suffix;
+    const std::size_t code_bytes = std::size_t(pr.rows) * (pr.cols / 2);
+    const std::size_t scale_bytes = std::size_t(pr.rows) * (pr.cols / linear::nvfp4::k_block_elems);
+    linear::Weight& w = *dsts[i];
+    w = {.rows = pr.rows, .cols = pr.cols, .group_size = linear::nvfp4::k_block_elems, .hadamard = hadamard};
+    w.codes = at(slot, base + ".weight", code_bytes, Dtype::u8, {pr.rows, pr.cols / 2});
+    if (scale_jobs) {
+      auto* dst = reinterpret_cast<std::uint8_t*>(at.reserve(slot, scale_bytes));
+      if (at.checkpoint() && dst) {
+        const TensorView& tv = expect_tensor(*at.checkpoint(), base + ".weight_scale", Dtype::f8_e4m3,
+                                             {pr.rows, pr.cols / linear::nvfp4::k_block_elems});
+        scale_jobs->push_back({tv.data, dst, pr.rows, pr.cols});
+      }
+      w.block_scale = dst;
+    } else {
+      w.block_scale = reinterpret_cast<const std::uint8_t*>(
+          at(slot, base + ".weight_scale", scale_bytes, Dtype::f8_e4m3,
+             {pr.rows, pr.cols / linear::nvfp4::k_block_elems}));
+    }
+    w.scale = reinterpret_cast<float*>(at(slot, base + ".weight_scale_2", sizeof(float), Dtype::f32, {1}));
+  }
+  l.ln1 = bf16s(at, slot, p + "input_layernorm.weight", hidden);
+  l.ln2 = bf16s(at, slot, p + "post_attention_layernorm.weight", hidden);
+  l.q_norm = bf16s(at, slot, p + "self_attn.q_norm.weight", head_dim);
+  l.k_norm = bf16s(at, slot, p + "self_attn.k_norm.weight", head_dim);
+  return l;
+}
+
+void pack_nvfp4_scales_cpu(const Nvfp4ScaleJob& job) {
+  const int k64 = job.cols / linear::nvfp4::k_mma_k;
+  constexpr int k_tile = 32;
+  for (int r0 = 0; r0 < job.rows; r0 += k_tile) {
+    const int r1 = std::min(r0 + k_tile, job.rows);
+    for (int k0 = 0; k0 < k64; k0 += k_tile) {
+      const int k1 = std::min(k0 + k_tile, k64);
+      for (int r = r0; r < r1; ++r) {
+        const std::byte* srow = job.src_linear + std::size_t(r) * k64 * sizeof(std::uint32_t);
+        for (int k = k0; k < k1; ++k) {
+          std::uint32_t word = 0;
+          std::memcpy(&word, srow + std::size_t(k) * sizeof(std::uint32_t), sizeof(word));
+          std::memcpy(job.dst_packed + (std::size_t(k) * job.rows + r) * sizeof(std::uint32_t), &word, sizeof(word));
+        }
+      }
+    }
+  }
 }
 
 Merger walk_merger(Placer& at, int slot, const std::string& p, int norm_width) {
@@ -487,9 +576,20 @@ std::vector<HostCopy> to_host_copies(const Safetensors& ckpt, const std::vector<
 
 }
 
+bool is_qwen3vl_checkpoint(const Safetensors& checkpoint) {
+  return checkpoint.has("model.embed_tokens.weight") && checkpoint.has("visual.patch_embed.proj.weight") &&
+         (checkpoint.has("model.layers.0.self_attn.q_proj.weight") ||
+          checkpoint.has("model.layers.0.self_attn.qkv_proj.weight"));
+}
+
+bool is_nvfp4_checkpoint(const Safetensors& checkpoint) {
+  return quant::has_quant_blocks(checkpoint, quant::Format::nvfp4, "model.layers.0.self_attn.qkv_proj", k_empty_root);
+}
+
 std::size_t layer_slot_bytes(WeightPrecision precision) {
   Placer sizing({nullptr});
   if (precision == WeightPrecision::int4) walk_layer_w4(sizing, 0, "");
+  else if (is_nvfp4_precision(precision)) walk_layer_nvfp4(sizing, 0, "", 0, true);
   else walk_layer(sizing, 0, "");
   return sizing.end(0);
 }
@@ -502,6 +602,11 @@ Layer layer_at(const std::byte* slot) {
 LayerW4 layer_w4_at(const std::byte* slot) {
   Placer view({const_cast<std::byte*>(slot)});
   return walk_layer_w4(view, 0, "");
+}
+
+LayerNvfp4 layer_nvfp4_at(const std::byte* slot, int hadamard, bool scales_packed) {
+  Placer view({const_cast<std::byte*>(slot)});
+  return walk_layer_nvfp4(view, 0, "", hadamard, scales_packed);
 }
 
 Vision vision_at(std::span<const std::byte* const> slot_ptrs) {
@@ -587,6 +692,211 @@ Host load_w4(const Safetensors& checkpoint, const fs::path& checkpoint_path) {
                                double(alloc.total) / 1e9, double(alloc.host.pieces.slot_bytes) / 1048576.0, sec,
                                cache.empty() ? "off" : cache.filename().string()));
   return std::move(alloc.host);
+}
+
+Host load_nvfp4(const Safetensors& checkpoint, WeightPrecision precision) {
+  if (!is_nvfp4_precision(precision))
+    throw std::invalid_argument("load_nvfp4: expected WeightPrecision::nvfp4 or nvfp4a8");
+  if (!is_nvfp4_checkpoint(checkpoint)) {
+    throw std::runtime_error(checkpoint.path().string() +
+                             ": checkpoint is not NVFP4 Qwen3-VL; export via `tela quantize --format nvfp4`");
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  const int hadamard = quant::detail::parse_nvfp4_hadamard(checkpoint, checkpoint.path());
+  AllocatedHost alloc = allocate_host(
+      precision, k_vision_pieces_w4,
+      [hadamard](Placer& p, int slot) { walk_layer_nvfp4(p, slot, "", hadamard, true); }, false);
+  alloc.host.nvfp4_hadamard = hadamard;
+
+  if (!alloc.host.is_pinned()) {
+    alloc.host.nvfp4_scales_packed = false;
+    Placer view(std::vector<std::byte*>(k_vision_pieces_w4 + layers, nullptr), &checkpoint);
+    walk_vision(view, k_vision_pieces_w4);
+    for (int layer = 0; layer < layers; ++layer)
+      walk_layer_nvfp4(view, k_vision_pieces_w4 + layer, "model.layers." + std::to_string(layer) + ".", hadamard, false);
+    alloc.host.pieces.copies = view.take_copies();
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    log("text_nvfp4", std::format("host=mmap gb={:.2f} slot_mb={:.1f} hadamard={} pieces={} load_s={:.2f}",
+                                  double(alloc.total) / 1e9, double(alloc.host.pieces.slot_bytes) / 1048576.0,
+                                  hadamard == linear::nvfp4::k_block_elems ? "16" : "none",
+                                  alloc.host.pieces.copies.size(), sec));
+    return std::move(alloc.host);
+  }
+
+  alloc.host.nvfp4_scales_packed = true;
+  Placer loading(alloc.bases, &checkpoint);
+  std::vector<Nvfp4ScaleJob> scale_jobs;
+  scale_jobs.reserve(std::size_t(layers) * 4);
+  walk_vision(loading, k_vision_pieces_w4);
+  for (int layer = 0; layer < layers; ++layer) {
+    walk_layer_nvfp4(loading, k_vision_pieces_w4 + layer, "model.layers." + std::to_string(layer) + ".", hadamard, true,
+                     &scale_jobs);
+  }
+  const std::vector<HostCopy> copies = to_host_copies(checkpoint, loading.jobs());
+  const bool used_mmap = std::any_of(copies.begin(), copies.end(),
+                                     [](const HostCopy& c) { return detail::source_uses_mmap(c.src); });
+  PinnedUploader loader("text_nvfp4_load");
+  loader.read_host_batch(copies);
+  run_parallel(k_pack_threads, scale_jobs.size(), [&](std::size_t i) { pack_nvfp4_scales_cpu(scale_jobs[i]); });
+  if (used_mmap || !scale_jobs.empty()) detail::release_mapped_pages(checkpoint.mapped());
+
+  const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  log("text_nvfp4", std::format("host=pinned gb={:.2f} slot_mb={:.1f} hadamard={} load_s={:.2f}",
+                                double(alloc.total) / 1e9, double(alloc.host.pieces.slot_bytes) / 1048576.0,
+                                hadamard == linear::nvfp4::k_block_elems ? "16" : "none", sec));
+  return std::move(alloc.host);
+}
+
+void export_nvfp4(const fs::path& checkpoint, const fs::path& out_path, cudaStream_t stream, int hadamard,
+                  bool search_4over6) {
+  if (hadamard != 0 && hadamard != linear::nvfp4::k_block_elems)
+    throw std::invalid_argument("text_encoder::export_nvfp4: hadamard must be 0 or 16");
+  const auto t0 = std::chrono::steady_clock::now();
+  const Safetensors src(checkpoint);
+  if (!is_qwen3vl_checkpoint(src))
+    throw std::runtime_error(checkpoint.string() + ": not a Qwen3-VL checkpoint");
+  if (is_nvfp4_checkpoint(src))
+    throw std::runtime_error(checkpoint.string() + ": checkpoint is already NVFP4");
+
+  std::vector<std::string> verbatim_prefix;
+  verbatim_prefix.push_back("model.embed_tokens.weight");
+  for (const std::string& name : src.names()) {
+    if (name.starts_with("visual.")) verbatim_prefix.push_back(name);
+  }
+  std::sort(verbatim_prefix.begin() + 1, verbatim_prefix.end());
+
+  std::vector<TensorSpec> specs;
+  specs.reserve(verbatim_prefix.size() + std::size_t(layers) * 16);
+  for (const std::string& name : verbatim_prefix) {
+    const TensorView& v = src.at(name);
+    specs.push_back({name, dtype_name(v.dtype), v.shape, v.bytes});
+  }
+  static constexpr std::array<const char*, 4> k_norm_suffixes = {
+      "input_layernorm.weight", "post_attention_layernorm.weight", "self_attn.q_norm.weight", "self_attn.k_norm.weight"};
+  for (int layer = 0; layer < layers; ++layer) {
+    const std::string p = "model.layers." + std::to_string(layer) + ".";
+    for (const char* suf : k_norm_suffixes) {
+      const TensorView& v = src.at(p + suf);
+      specs.push_back({p + suf, dtype_name(v.dtype), v.shape, v.bytes});
+    }
+    for (const Nvfp4Proj& pr : k_nvfp4_projs) {
+      const std::string base = p + pr.suffix;
+      specs.push_back({base + ".weight", "U8", {pr.rows, pr.cols / 2}, std::uint64_t(pr.rows) * (pr.cols / 2)});
+      specs.push_back({base + ".weight_scale", "F8_E4M3", {pr.rows, pr.cols / linear::nvfp4::k_block_elems},
+                       std::uint64_t(pr.rows) * (pr.cols / linear::nvfp4::k_block_elems)});
+      specs.push_back({base + ".weight_scale_2", "F32", {1}, sizeof(float)});
+    }
+  }
+
+  std::vector<std::pair<std::string, std::string>> meta = {
+      {"format", "nvfp4"},
+      {"self_contained", "true"},
+      {"model_family", "qwen3vl"},
+      {"block_size", std::to_string(linear::nvfp4::k_block_elems)},
+      {"scale_dtype", "F8_E4M3"},
+      {"hadamard", hadamard == linear::nvfp4::k_block_elems ? "16" : "none"},
+      {"weight_scale_search", search_4over6 ? "4over6" : "absmax"},
+      {"vision_dtype", "BF16"},
+  };
+  if (const auto it = src.metadata().find("minimax_h3_te"); it != src.metadata().end())
+    meta.emplace_back("minimax_h3_te", it->second);
+
+  SafetensorsStreamWriter writer(out_path, specs, meta);
+  auto release_view = [&](const TensorView& v) {
+    src.advise_dontneed(v.data, v.bytes);
+    os::trim_working_set(std::size_t(256) << 20);
+  };
+  for (const std::string& name : verbatim_prefix) {
+    const TensorView& v = src.at(name);
+    writer.write_host(v.data, v.bytes);
+    release_view(v);
+  }
+
+  float* d_f32 = nullptr;
+  std::uint8_t* d_stage = nullptr;
+  float* d_scale = nullptr;
+  std::uint8_t* d_nvfp4 = nullptr;
+  std::uint8_t* d_scales_lin = nullptr;
+  auto carve = [&](Bump& b) {
+    d_f32 = b.alloc<float>(std::size_t(2 * ffn) * hidden);
+    d_stage = b.alloc<std::uint8_t>(std::size_t(ffn) * hidden * sizeof(__nv_bfloat16));
+    d_scale = b.alloc<float>(ffn);
+    d_nvfp4 = b.alloc<std::uint8_t>(linear::nvfp4::weight_bytes(2 * ffn, hidden));
+    d_scales_lin = b.alloc<std::uint8_t>(std::size_t(2 * ffn) * (hidden / linear::nvfp4::k_block_elems));
+  };
+  Bump meas = Bump::measure();
+  carve(meas);
+  Arena scratch;
+  scratch.resize(meas.bytes());
+  Bump bump = Bump::over(scratch.at(0), scratch.capacity());
+  carve(bump);
+
+  auto dequant_src = [&](const std::string& name, int rows, int cols, float* dst_f32) {
+    const TensorView& wv = src.at(name + ".weight");
+    if (wv.shape.size() != 2 || wv.shape[0] != rows || wv.shape[1] != cols)
+      throw std::runtime_error(checkpoint.string() + ": unexpected shape for " + name + ".weight");
+    if (wv.dtype == Dtype::i8) {
+      const TensorView& sv = expect_tensor(src, name + ".weight_scale", Dtype::f32, {rows, 1});
+      CUDA_CHECK(cudaMemcpyAsync(d_stage, wv.data, wv.bytes, cudaMemcpyHostToDevice, stream));
+      CUDA_CHECK(cudaMemcpyAsync(d_scale, sv.data, sv.bytes, cudaMemcpyHostToDevice, stream));
+      linear::int8::dequantize_weight({.codes = d_stage, .scale = d_scale, .rows = rows, .cols = cols}, dst_f32, stream);
+      release_view(wv);
+      release_view(sv);
+    } else if (wv.dtype == Dtype::bf16) {
+      CUDA_CHECK(cudaMemcpyAsync(d_stage, wv.data, wv.bytes, cudaMemcpyHostToDevice, stream));
+      vision_ops::widen_bf16(reinterpret_cast<const __nv_bfloat16*>(d_stage), dst_f32, std::size_t(rows) * cols, stream);
+      release_view(wv);
+    } else {
+      throw std::runtime_error(checkpoint.string() + ": unsupported dtype " + std::string(dtype_name(wv.dtype)) +
+                               " for " + name + ".weight (expected I8 or BF16)");
+    }
+  };
+
+  auto quant_and_write = [&](int rows, int cols) {
+    const linear::Weight out_w = linear::nvfp4::place_weight(d_nvfp4, rows, cols, hadamard, false);
+    linear::nvfp4::quantize_weight(d_f32, out_w, stream, search_4over6);
+    linear::nvfp4::unpack_weight_scales(out_w.block_scale, d_scales_lin, rows, cols, stream);
+    writer.write_dev(out_w.codes, std::size_t(rows) * (cols / 2), stream);
+    writer.write_dev(d_scales_lin, std::size_t(rows) * (cols / linear::nvfp4::k_block_elems), stream);
+    writer.write_dev(out_w.scale, sizeof(float), stream);
+  };
+
+  constexpr int q = q_heads * head_dim, kv = kv_heads * head_dim;
+  for (int layer = 0; layer < layers; ++layer) {
+    const std::string p = "model.layers." + std::to_string(layer) + ".";
+    for (const char* suf : k_norm_suffixes) {
+      const TensorView& v = src.at(p + suf);
+      writer.write_host(v.data, v.bytes);
+    }
+    dequant_src(p + "self_attn.q_proj", q, hidden, d_f32);
+    dequant_src(p + "self_attn.k_proj", kv, hidden, d_f32 + std::size_t(q) * hidden);
+    dequant_src(p + "self_attn.v_proj", kv, hidden, d_f32 + std::size_t(q + kv) * hidden);
+    quant_and_write(qkv_rows, hidden);
+
+    dequant_src(p + "self_attn.o_proj", hidden, q, d_f32);
+    quant_and_write(hidden, q);
+
+    dequant_src(p + "mlp.gate_proj", ffn, hidden, d_f32);
+    dequant_src(p + "mlp.up_proj", ffn, hidden, d_f32 + std::size_t(ffn) * hidden);
+    quant_and_write(2 * ffn, hidden);
+
+    dequant_src(p + "mlp.down_proj", hidden, ffn, d_f32);
+    quant_and_write(hidden, ffn);
+
+    if ((layer + 1) % 10 == 0) {
+      const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      log("text_nvfp4", std::format("exporting [{}/{}] ({:.1f} s)", layer + 1, layers, sec));
+    }
+  }
+
+  gpu::sync_setup(stream);
+  writer.finish();
+  detail::release_mapped_pages(src.mapped());
+  const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  const double gb = double(fs::file_size(out_path)) / 1e9;
+  log("text_nvfp4", std::format("exported self-contained ({:.2f} GB · hadamard={} · search={} · {:.2f} s · {})",
+                                gb, hadamard == linear::nvfp4::k_block_elems ? "16" : "none",
+                                search_4over6 ? "4over6" : "absmax", sec, out_path.string()));
 }
 
 }

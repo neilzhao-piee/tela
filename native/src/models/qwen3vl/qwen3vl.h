@@ -45,13 +45,19 @@ inline constexpr int k_vision_pieces_w4 = 5;
 inline constexpr int k_w4_group = 32;
 inline constexpr int k_mlp_chunk = 4096;
 
-enum class WeightPrecision : std::uint8_t { int8, int4 };
+enum class WeightPrecision : std::uint8_t { int8, int4, nvfp4, nvfp4a8 };
+
+inline constexpr bool is_nvfp4_precision(WeightPrecision precision) noexcept {
+  return precision == WeightPrecision::nvfp4 || precision == WeightPrecision::nvfp4a8;
+}
 
 struct Host {
   std::unique_ptr<Pinned> region;
   Pieces pieces;
   WeightPrecision precision = WeightPrecision::int8;
   int vision_piece_count = vision_pieces;
+  int nvfp4_hadamard = 0;
+  bool nvfp4_scales_packed = true;
 
   bool is_pinned() const { return region && region->is_pinned(); }
   std::byte* data() const { return region ? region->data() : nullptr; }
@@ -60,6 +66,12 @@ struct Host {
 struct Layer {
   linear::Weight qkv, o, gate_up, down;
   const __nv_bfloat16 *ln1 = nullptr, *ln2 = nullptr, *q_norm = nullptr, *k_norm = nullptr;
+};
+
+struct LayerNvfp4 {
+  linear::Weight qkv, o, gate_up, down;
+  const __nv_bfloat16 *ln1 = nullptr, *ln2 = nullptr, *q_norm = nullptr, *k_norm = nullptr;
+  bool scales_packed = true;
 };
 
 struct W4Linear {
@@ -91,11 +103,17 @@ struct Vision {
   Merger deepstack[3], merger;
 };
 
+bool is_qwen3vl_checkpoint(const Safetensors& checkpoint);
+bool is_nvfp4_checkpoint(const Safetensors& checkpoint);
 Host load(const Safetensors& checkpoint);
 Host load_w4(const Safetensors& checkpoint, const std::filesystem::path& checkpoint_path = {});
+Host load_nvfp4(const Safetensors& checkpoint, WeightPrecision precision = WeightPrecision::nvfp4);
+void export_nvfp4(const std::filesystem::path& checkpoint, const std::filesystem::path& out_path,
+                  cudaStream_t stream, int hadamard = 0, bool search_4over6 = true);
 std::size_t layer_slot_bytes(WeightPrecision precision);
 Layer layer_at(const std::byte* slot);
 LayerW4 layer_w4_at(const std::byte* slot);
+LayerNvfp4 layer_nvfp4_at(const std::byte* slot, int hadamard = 0, bool scales_packed = true);
 Vision vision_at(std::span<const std::byte* const> slot_ptrs);
 Vision vision_at(const std::byte* v0, const std::byte* v1, const std::byte* v2);
 
@@ -188,6 +206,8 @@ void scatter(Scatter op, float* h, const __nv_bfloat16* features, const std::int
              cudaStream_t stream);
 linear::Coded rms_norm_quantize_int8(const float* h, const __nv_bfloat16* weight, int rows, float eps, void* memory,
                                      cudaStream_t stream);
+void rms_norm_f32_to_bf16(const float* h, const __nv_bfloat16* weight, int rows, float eps, __nv_bfloat16* out,
+                          cudaStream_t stream);
 void add_residual(float* h, const __nv_bfloat16* delta, std::size_t count, cudaStream_t stream);
 void to_bf16(const float* h, __nv_bfloat16* out, std::size_t count, cudaStream_t stream);
 void unpack_w4_to_i8(const std::uint8_t* codes, const std::uint16_t* params, int rows, int cols, std::int8_t* out,
@@ -197,6 +217,9 @@ void reduce_prompt_attn(const __nv_bfloat16* clip_qkv, const __nv_bfloat16* pref
 void forward_lm_layer(nn::Ctx& c, int index, const Layer& w, const Rows& rows, float* h, __nv_bfloat16* prefix_kv,
                       const AttnCapture* capture = nullptr, int attn_chunk = k_mlp_chunk,
                       int mlp_chunk_rows = k_mlp_chunk, bool is_single_kv_slot = false);
+void forward_lm_layer(nn::Ctx& c, int index, const LayerNvfp4& w, const Rows& rows, float* h, __nv_bfloat16* prefix_kv,
+                      linear::Path proj_path, linear::Path down_path, const AttnCapture* capture = nullptr,
+                      int attn_chunk = k_mlp_chunk, int mlp_chunk_rows = k_mlp_chunk, bool is_single_kv_slot = false);
 
 struct Span {
   Picture first, second;
@@ -217,6 +240,12 @@ void run_vision_pieces(Ring& ring, int v_pieces, std::span<const Span> spans, vo
                        int max_chunk_patches, cudaStream_t stream);
 
 namespace detail {
+
+std::unique_ptr<Encoder, Close> open_nvfp4_emulated(const std::filesystem::path& checkpoint,
+                                                    const std::filesystem::path& tokenizer,
+                                                    linear::Path proj_path, linear::Path down_path);
+void dequantize_nvfp4_coded_f32(const linear::Coded& x, linear::Path path, float* out, cudaStream_t stream);
+void dual_swiglu_f32_to_bf16(const float* gate_up, __nv_bfloat16* out, int rows, int half_cols, cudaStream_t stream);
 
 inline bool source_uses_mmap(const ByteSource& src) noexcept {
   return !src.file || src.file->direct_align_bytes() == 0 || src.file->is_cached(src.offset_bytes, src.bytes);

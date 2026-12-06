@@ -11,6 +11,7 @@
 #include "engine/request.h"
 #include "engine/stages.h"
 #include "kernels/linear/calibrate_int4.h"
+#include "kernels/linear/nvfp4_format.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/hessian_h3.h"
 #include "models/h3/dit_sampler.h"
@@ -285,7 +286,7 @@ bool same_codecs(const Options& a, const Options& b) {
   return a.text_encoder == b.text_encoder && a.video_vae == b.video_vae && a.video_vae_decode == b.video_vae_decode &&
          a.image_vae == b.image_vae && a.audio_vae == b.audio_vae && a.tokenizer == b.tokenizer &&
          a.is_vae_encode_int8 == b.is_vae_encode_int8 && a.vae_decode_precision == b.vae_decode_precision &&
-         a.is_text_int4 == b.is_text_int4 && a.vram_budget == b.vram_budget;
+         a.text_precision == b.text_precision && a.vram_budget == b.vram_budget;
 }
 
 plan::Settings effective_attention(const Options& options) {
@@ -313,7 +314,9 @@ std::string identity_of(const Options& o) {
   if (o.is_vae_encode_int8) id += "|vae_enc_int8=1";
   if (o.vae_decode_precision == vae::DecodePrecision::int4) id += "|vae_dec=int4";
   else if (o.vae_decode_precision == vae::DecodePrecision::int8_bf16) id += "|vae_dec=int8_bf16";
-  if (o.is_text_int4) id += "|text_int4=1";
+  if (o.text_precision == text_encoder::WeightPrecision::int4) id += "|text_int4=1";
+  else if (o.text_precision == text_encoder::WeightPrecision::nvfp4) id += "|text=nvfp4";
+  else if (o.text_precision == text_encoder::WeightPrecision::nvfp4a8) id += "|text=nvfp4a8";
   if (o.window_frames != 0) id += "|wf=" + std::to_string(o.window_frames);
   if (o.window_overlap != 0) id += "|wo=" + std::to_string(o.window_overlap);
   if (!o.codec_opsd.ref_mask.empty()) id += "|ref_mask=" + o.codec_opsd.ref_mask.string();
@@ -333,7 +336,7 @@ Codecs& ensure_codecs(h3_engine& e) {
         .video_vae_decode = e.options.video_vae_decode, .image_vae = e.options.image_vae,
         .audio_vae = e.options.audio_vae, .tokenizer = e.options.tokenizer, .models = e.options.models,
         .is_vae_encode_int8 = e.options.is_vae_encode_int8, .vae_decode_precision = e.options.vae_decode_precision,
-        .is_text_int4 = e.options.is_text_int4, .vram_budget = e.options.vram_budget,
+        .text_precision = e.options.text_precision, .vram_budget = e.options.vram_budget,
         .is_preload_codecs = e.options.is_preload_codecs,
     });
   }
@@ -781,7 +784,8 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
     e.active_prompt_frames = 0;
     codecs.finish_encode();
   }};
-  const std::size_t enc_host_need_bytes = e.options.is_text_int4 ? (std::size_t(16) << 30) : (std::size_t(3) << 30);
+  const std::size_t enc_host_need_bytes =
+      e.options.text_precision == text_encoder::WeightPrecision::int4 ? (std::size_t(16) << 30) : (std::size_t(3) << 30);
   if (host_ram_tight_for(enc_host_need_bytes)) release_dit_host_pins(e);
   const ConditioningResult cond = encode_conditioning(e, s, codecs, out);
   pack_dit_request(e, s, codecs, cond, eff_budget_bytes, out);
@@ -1083,6 +1087,19 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   cudaStream_t stream = nullptr;
   CUDA_CHECK(cudaStreamCreate(&stream));
   ScopeGuard destroy_stream{[&] { if (stream) cudaStreamDestroy(stream); }};
+  {
+    const Safetensors probe(opts.checkpoint);
+    if (text_encoder::is_qwen3vl_checkpoint(probe)) {
+      if (opts.quantize_format != linear::Format::nvfp4)
+        throw std::runtime_error("tela quantize: Qwen3-VL export only supports --format nvfp4");
+      if (!opts.loras.empty() || !opts.dwd_adapter.empty())
+        throw std::runtime_error("tela quantize: Qwen3-VL export does not accept --lora or --dwd-adapter");
+      const int hadamard = opts.is_nvfp4_hadamard ? linear::nvfp4::k_block_elems : 0;
+      text_encoder::export_nvfp4(opts.checkpoint, out_path, stream, hadamard, true);
+      gpu::sync_download(stream);
+      return;
+    }
+  }
   const bool dwd_has_dit = has_dit_adapter_tensors(opts.dwd_adapter);
   const fs::path overlay = resolve_adapter_overlay(opts);
   const std::vector<lora::File> eff_loras = effective_loras(opts, dwd_has_dit);

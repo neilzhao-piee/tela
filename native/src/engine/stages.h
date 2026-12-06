@@ -6,6 +6,7 @@
 #include "models/h3/config.h"
 #include "models/h3/dit.h"
 #include "models/h3/video_vae.h"
+#include "models/qwen3vl/qwen3vl.h"
 
 #include <cuda_runtime.h>
 
@@ -152,7 +153,7 @@ struct CodecPaths {
   std::filesystem::path models;
   bool is_vae_encode_int8 = true;
   vae::DecodePrecision vae_decode_precision = vae::DecodePrecision::int8;
-  bool is_text_int4 = false;
+  text_encoder::WeightPrecision text_precision = text_encoder::WeightPrecision::int8;
   std::optional<std::size_t> vram_budget;
   std::optional<bool> is_preload_codecs;
 };

@@ -187,8 +187,21 @@ void apply_quant(Options& options, std::string_view value) {
       fail("quant", value, "vae-video-dec must be one of int8 int8:bf16 int4");
     }
   } else if (part == "text") {
-    if (type == "int8" || type == "int4") options.is_text_int4 = (type == "int4");
-    else fail("quant", value, "text must be one of int8 int4");
+    if (type == "int8") {
+      options.text_precision = text_encoder::WeightPrecision::int8;
+      if (!options.has_explicit_text_encoder) options.text_encoder = k_text_int8_file;
+    } else if (type == "int4") {
+      options.text_precision = text_encoder::WeightPrecision::int4;
+      if (!options.has_explicit_text_encoder) options.text_encoder = k_text_int8_file;
+    } else if (type == "nvfp4") {
+      options.text_precision = text_encoder::WeightPrecision::nvfp4;
+      if (!options.has_explicit_text_encoder) options.text_encoder = k_text_nvfp4_file;
+    } else if (type == "nvfp4a8") {
+      options.text_precision = text_encoder::WeightPrecision::nvfp4a8;
+      if (!options.has_explicit_text_encoder) options.text_encoder = k_text_nvfp4_file;
+    } else {
+      fail("quant", value, "text must be one of int8 int4 nvfp4 nvfp4a8");
+    }
   } else {
     fail("quant", value, "unknown part '" + part + "' (must be one of dit attn attn-dense attn-sparse vae-video-enc vae-video-dec text)");
   }
@@ -254,7 +267,7 @@ bool apply_model_option(Options& options, std::string_view key, std::string_view
     set_path(options.checkpoint, key, value);
     if (!prev.empty() && options.checkpoint != prev && !state.has_knots) options.pack.knots.clear();
   } else if (key == "models") set_path(options.models, key, value);
-  else if (key == "text-encoder") set_path(options.text_encoder, key, value);
+  else if (key == "text-encoder") { set_path(options.text_encoder, key, value); options.has_explicit_text_encoder = true; }
   else if (key == "video-vae") { set_path(options.video_vae, key, value); options.has_explicit_video_vae = true; }
   else if (key == "video-vae-decode") {
     set_path(options.video_vae_decode, key, value);
@@ -530,6 +543,12 @@ gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options) {
     throw std::runtime_error("vae-video-dec=int4 is unsupported on compute capability " +
                              std::to_string(facts.cc / 10) + "." + std::to_string(facts.cc % 10) +
                              " (s4x4 MMA removed on sm_90+); use --quant vae-video-dec=int8");
+  }
+  if (text_encoder::is_nvfp4_precision(options.text_precision) &&
+      !gpu::supported(linear::Format::nvfp4, linear::Path::base, facts)) {
+    throw std::runtime_error("text=nvfp4 requires Blackwell (sm_120+); got compute capability " +
+                             std::to_string(facts.cc / 10) + "." + std::to_string(facts.cc % 10) +
+                             "; use --quant text=int8 or --quant text=int4");
   }
   gpu::Overrides overrides = options.overrides;
   if (!overrides.weights) {
