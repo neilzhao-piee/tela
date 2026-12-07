@@ -12,7 +12,7 @@ if(UNIX AND NOT DEFINED CMAKE_CUDA_COMPILER AND NOT DEFINED ENV{CUDACXX} AND EXI
 endif()
 
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-  set(CMAKE_CUDA_ARCHITECTURES 86 89 120)
+  set(CMAKE_CUDA_ARCHITECTURES 75 86 89 120)
 endif()
 
 project(h3 LANGUAGES CXX CUDA)
@@ -76,7 +76,7 @@ function(h3_apply_warnings target)
       list(APPEND _msvc_flags /WX)
     endif()
     target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_msvc_flags}>")
-    target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:__cplusplus,/bigobj>")
+    target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:preprocessor,/Zc:__cplusplus,/bigobj>")
   else()
     set(_cxx_flags -Wall -Wextra -Wno-missing-field-initializers)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -320,6 +320,7 @@ add_library(tela_w4a4 SHARED
   src/kernels/linear/int4_gemm.cu
   src/kernels/linear/w4a8_gemm.cu
   src/kernels/linear/blas.cpp
+  src/kernels/linear/blas_sm75.cu
   src/kernels/linear/w4a4_c.cu
 )
 target_compile_definitions(tela_w4a4 PRIVATE TELA_W4A4_BUILDING_SHARED)
