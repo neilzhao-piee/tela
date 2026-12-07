@@ -116,6 +116,7 @@ struct OpenOptions {
 
 struct Host {
   std::unique_ptr<Pinned> region;
+  std::unique_ptr<os::MappedFile> w4_mapped;
   Pieces pieces;
   WeightPrecision precision = WeightPrecision::int8;
   int vision_piece_count = vision_pieces;

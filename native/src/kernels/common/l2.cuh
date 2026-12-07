@@ -166,7 +166,12 @@ __device__ __forceinline__ void st8(void* ptr, uint2 v, std::uint64_t pol) {
 }
 
 __device__ __forceinline__ void cp_async16(std::uint32_t dst, const void* gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(gmem));
+#else
+  const uint4 v = *static_cast<const uint4*>(gmem);
+  asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};" ::"r"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+#endif
 }
 
 template <Evict E>

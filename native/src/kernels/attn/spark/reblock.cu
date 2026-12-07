@@ -26,7 +26,7 @@ constexpr int fanout = 16;
 constexpr int directions = fanout - 1;
 constexpr int max_node_rows = 4096;
 constexpr int max_node_rows_unsupervised = 8192;
-constexpr int route_smem_max_tokens = 90000;
+constexpr int route_smem_max_tokens = 60000;
 constexpr int big_level_threads = 1024, small_level_threads = 256, tiny_level_threads = 128;
 constexpr int root_threads = 1024;
 constexpr int record_warps = 8;
@@ -416,13 +416,19 @@ __device__ void build_directions(Proxy& p, WarpScratch* scratch, const int* cum,
   }
 }
 
-constexpr int gram_threads = 1024, gram_stride = head_dim + 1;
+constexpr int gram_threads = 1024;
+constexpr std::size_t factor_smem_floats =
+    (std::size_t(head_dim) * (head_dim + 1) / 2) > (32 * std::size_t(head_dim))
+        ? (std::size_t(head_dim) * (head_dim + 1) / 2)
+        : (32 * std::size_t(head_dim));
+
+__device__ __forceinline__ int factor_tri(int r, int c) { return (r * (r + 1)) / 2 + c; }
 
 template <bool from_samples>
 __global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, const __nv_bfloat16* q_samples, const Domain domain, __nv_bfloat16* factor) {
   extern __shared__ __align__(16) float smem[];
   float* m = smem;
-  float* batch = smem + head_dim * gram_stride;
+  float* batch = smem;
   __shared__ float ridge, diagonal;
   const int h = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int count = domain.video_tokens / leaf;
@@ -454,33 +460,38 @@ __global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, 
     for (int e = 0; e < 16; ++e) acc[e] += part[e];
     __syncthreads();
   }
-  for (int quarter = 0; quarter < 4; ++quarter)
-    for (int e = 0; e < 4; ++e) m[i * gram_stride + quarter * 32 + group * 4 + e] = __fdiv_rn(acc[quarter * 4 + e], float(count));
+  for (int quarter = 0; quarter < 4; ++quarter) {
+    for (int e = 0; e < 4; ++e) {
+      const int col = quarter * 32 + group * 4 + e;
+      if (col <= i) m[factor_tri(i, col)] = __fdiv_rn(acc[quarter * 4 + e], float(count));
+    }
+  }
   __syncthreads();
   if (threadIdx.x == 0) {
     float trace = 0.f;
-    for (int k = 0; k < head_dim; ++k) trace += m[k * gram_stride + k];
+    for (int k = 0; k < head_dim; ++k) trace += m[factor_tri(k, k)];
     ridge = fmaxf(1e-3f * (trace / float(head_dim)), 1e-6f);
   }
   __syncthreads();
-  if (threadIdx.x < head_dim) m[threadIdx.x * gram_stride + threadIdx.x] += ridge;
+  if (threadIdx.x < head_dim) m[factor_tri(threadIdx.x, threadIdx.x)] += ridge;
   const int row = threadIdx.x;
   for (int j = 0; j < head_dim; ++j) {
     float s = 0.f;
     if (row >= j && row < head_dim) {
       float dot = 0.f;
-      for (int k = 0; k < j; ++k) dot = fmaf(m[row * gram_stride + k], m[j * gram_stride + k], dot);
-      s = m[row * gram_stride + j] - dot;
+      for (int k = 0; k < j; ++k) dot = fmaf(m[factor_tri(row, k)], m[factor_tri(j, k)], dot);
+      s = m[factor_tri(row, j)] - dot;
       if (row == j) diagonal = sqrtf(fmaxf(s, 1e-12f));
     }
     __syncthreads();
-    if (row > j && row < head_dim) m[row * gram_stride + j] = __fdiv_rn(s, diagonal);
-    if (row == j) m[j * gram_stride + j] = diagonal;
+    if (row > j && row < head_dim) m[factor_tri(row, j)] = __fdiv_rn(s, diagonal);
+    if (row == j) m[factor_tri(j, j)] = diagonal;
     __syncthreads();
   }
   if (row < head_dim)
     for (int j = 0; j < head_dim; j += 2) {
-      const __nv_bfloat162 pair = __floats2bfloat162_rn(j <= row ? m[row * gram_stride + j] : 0.f, j + 1 <= row ? m[row * gram_stride + j + 1] : 0.f);
+      const __nv_bfloat162 pair = __floats2bfloat162_rn(j <= row ? m[factor_tri(row, j)] : 0.f,
+                                                        j + 1 <= row ? m[factor_tri(row, j + 1)] : 0.f);
       *reinterpret_cast<__nv_bfloat162*>(&factor[(std::size_t(h) * head_dim + row) * head_dim + j]) = pair;
     }
 }
@@ -779,9 +790,10 @@ __host__ __device__ inline LevelLayout level_layout(int rows, int max_children, 
     l.dirs = at;
     at += (max_children - 1) * head_dim * sizeof(float);
   }
+  const bool omit_ids = !has_teacher && rows > 4096;
   l.cum = at;
   l.ids = l.cum + std::size_t(max_children + 1) * sizeof(int);
-  l.tag = l.ids + rows * sizeof(int);
+  l.tag = l.ids + (omit_ids ? 0 : std::size_t(rows) * sizeof(int));
   l.forced = l.tag + rows;
   l.total = l.forced + (has_teacher ? rows : 0);
   return l;
@@ -805,6 +817,7 @@ __global__ void __launch_bounds__(Threads, Threads == tiny_level_threads ? 3 : 1
   int padded = 1;
   while (padded < n) padded *= 2;
   const bool is_approx = n > 1024;
+  const bool omit_ids = !teacher && max_rows > 4096;
   extern __shared__ __align__(16) unsigned char raw[];
   const int threads = blockDim.x;
   const LevelLayout layout = level_layout(max_rows, max_children, teacher != nullptr);
@@ -821,7 +834,12 @@ __global__ void __launch_bounds__(Threads, Threads == tiny_level_threads ? 3 : 1
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, warps = threads / 32;
   std::int32_t* node_rows = perm + std::size_t(h) * tokens + std::size_t(begin) * leaf;
   const std::int32_t* node_source = teacher ? teacher + std::size_t(h) * tokens + std::size_t(begin) * leaf : node_rows;
-  for (int i = threadIdx.x; i < n; i += threads) ids[i] = node_source[i], tag[i] = 0;
+  const std::int32_t* ids_ro = omit_ids ? node_source : ids;
+  if (omit_ids) {
+    for (int i = threadIdx.x; i < n; i += threads) tag[i] = 0;
+  } else {
+    for (int i = threadIdx.x; i < n; i += threads) ids[i] = node_source[i], tag[i] = 0;
+  }
   fill_child_cum(size, children, cum);
   __syncthreads();
   if (teacher) {
@@ -832,7 +850,7 @@ __global__ void __launch_bounds__(Threads, Threads == tiny_level_threads ? 3 : 1
   }
   for (int j = warp; j < landmarks; j += warps) {
     const int start = j * n / landmarks, length = (j + 1) * n / landmarks - start;
-    const uint2 v = *reinterpret_cast<const uint2*>(&kp[(std::size_t(h) * tokens + ids[start + length / 2]) * head_dim + 4 * lane]);
+    const uint2 v = *reinterpret_cast<const uint2*>(&kp[(std::size_t(h) * tokens + ids_ro[start + length / 2]) * head_dim + 4 * lane]);
     *reinterpret_cast<uint2*>(&p.centre[j][4 * lane]) = v;
     if (lane == 0) p.weight[0][j] = length;
   }
@@ -856,7 +874,7 @@ __global__ void __launch_bounds__(Threads, Threads == tiny_level_threads ? 3 : 1
   for (int tile = warp; warp < scorers && tile * 16 < n; tile += scorers) {
     const int first = tile * 16;
     const __nv_bfloat16* base = kp + std::size_t(h) * tokens * head_dim;
-    score_tile([&](int i) { return first + i < n ? base + std::size_t(ids[first + i]) * head_dim : nullptr; }, tiles + warp * 16 * tile_stride, wanted,
+    score_tile([&](int i) { return first + i < n ? base + std::size_t(ids_ro[first + i]) * head_dim : nullptr; }, tiles + warp * 16 * tile_stride, wanted,
                [&](int i, int t, float score) {
                  if (t < children - 1 && first + i < n) node_scores[std::size_t(t) * n + first + i] = score;
                });
@@ -882,7 +900,7 @@ __global__ void __launch_bounds__(Threads, Threads == tiny_level_threads ? 3 : 1
         __syncthreads();
         for (int i = threadIdx.x; i < n; i += threads) {
           const int t = tag[i], node = t - (nodes - 1);
-          const unsigned key = unsigned(make_key(node_scores[std::size_t(t) * n + i], ids[i], quant, true));
+          const unsigned key = unsigned(make_key(node_scores[std::size_t(t) * n + i], ids_ro[i], quant, true));
           if (pass == 3 || (key >> (8 * (pass + 1))) == cutoff[node])
             atomicAdd(&histogram[node * 256 + ((key >> (8 * pass)) & 255)], 1);
         }
@@ -899,10 +917,10 @@ __global__ void __launch_bounds__(Threads, Threads == tiny_level_threads ? 3 : 1
       for (int i = threadIdx.x; i < n; i += threads) {
         const int t = tag[i], node = t - (nodes - 1), start = node * node_size, mid = start + node_size / 2;
         const Key cut = Key(cutoff[node]);
-        const Key key = make_key(node_scores[std::size_t(t) * n + i], ids[i], quant, true);
+        const Key key = make_key(node_scores[std::size_t(t) * n + i], ids_ro[i], quant, true);
         const bool is_left = key <= cut;
         if (!teacher || is_left != (((forced[i] >> (bits - depth - 1)) & 1) == 0))
-          note_margin(margin, (std::size_t(h) * tokens + ids[i]) * 2 + 1, key, cut, quant, true);
+          note_margin(margin, (std::size_t(h) * tokens + ids_ro[i]) * 2 + 1, key, cut, quant, true);
         tag[i] = node_size == 2 ? (finished | (is_left ? start : mid)) : (2 * t + (is_left ? 1 : 2));
       }
       __syncthreads();
@@ -934,8 +952,14 @@ __global__ void __launch_bounds__(Threads, Threads == tiny_level_threads ? 3 : 1
       __syncthreads();
     }
   }
+  int* deal_ids = ids;
+  if (omit_ids) {
+    deal_ids = reinterpret_cast<int*>(raw + 4096);
+    for (int i = threadIdx.x; i < n; i += threads) deal_ids[i] = node_source[i];
+    __syncthreads();
+  }
   int* tally = reinterpret_cast<int*>(raw);
-  deal_to_children(n, children, cum, tag, ids, tally, tally + 32 * fanout, node_rows);
+  deal_to_children(n, children, cum, tag, deal_ids, tally, tally + 32 * fanout, node_rows);
 }
 
 struct Carve {
@@ -1018,7 +1042,7 @@ std::size_t reblock_bytes(int video_tokens, int heads) { return carve(video_toke
 
 void fit_factor(const Source& src, const Domain& domain, __nv_bfloat16* factor, cudaStream_t stream) {
   check_call(src, domain);
-  const std::size_t bytes = (head_dim * gram_stride + 32 * head_dim) * sizeof(float);
+  const std::size_t bytes = factor_smem_floats * sizeof(float);
   ptx::configure_smem<factor_kernel<false>>(int(bytes));
   factor_kernel<false><<<domain.heads, gram_threads, bytes, stream>>>(src, nullptr, domain, factor);
   CUDA_CHECK(cudaGetLastError());
@@ -1039,7 +1063,7 @@ void run_reblock(const Source& src, const __nv_bfloat16* q_samples, const std::i
   if (!factor) {
     __nv_bfloat16* dst_factor = reinterpret_cast<__nv_bfloat16*>(base + c.factor);
     if constexpr (chunked) {
-      const std::size_t bytes = (head_dim * gram_stride + 32 * head_dim) * sizeof(float);
+      const std::size_t bytes = factor_smem_floats * sizeof(float);
       ptx::configure_smem<factor_kernel<true>>(int(bytes));
       factor_kernel<true><<<heads, gram_threads, bytes, stream>>>(Source{}, q_samples, domain, dst_factor);
       CUDA_CHECK(cudaGetLastError());

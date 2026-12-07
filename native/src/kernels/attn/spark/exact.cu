@@ -584,7 +584,10 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
     CUDA_CHECK(cudaGetLastError());
   }
   if (dims.sink_first > 0) {
-    exact_sparse_kernel<use_fp8, 2><<<dim3(dims.sink_first, dims.heads), threads, 0, stream>>>(pm);
+    if (ptx::device_cc() >= 80)
+      exact_sparse_kernel<use_fp8, 2><<<dim3(dims.sink_first, dims.heads), threads, 0, stream>>>(pm);
+    else
+      exact_sparse_kernel<use_fp8, 1><<<dim3(dims.sink_first, dims.heads), threads, 0, stream>>>(pm);
     CUDA_CHECK(cudaGetLastError());
   }
 }

@@ -1,9 +1,18 @@
+#include "kernels/linear/blas.h"
 #include "kernels/linear/int4_common.cuh"
 
 namespace h3::linear::int4 {
 namespace {
 
 using namespace detail;
+
+__global__ void swiglu_to_plain_int4_kernel(const __nv_bfloat16* __restrict__ fc1_out,
+                                            __nv_bfloat16* __restrict__ act_out, int rows, int cols) {
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= std::size_t(rows) * cols) return;
+  const int r = int(idx / cols), c = int(idx % cols);
+  act_out[idx] = __float2bfloat16_rn(load_elem(Input::swiglu, fc1_out, r, c, cols));
+}
 
 struct StageBuf128 {
   alignas(128) std::uint8_t A[kBM * (kBK / 2)];
@@ -547,6 +556,40 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
                                                                                  total);
       CUDA_CHECK(cudaGetLastError());
     } else {
+      int dev_q = 0, optin = 0;
+      CUDA_CHECK(cudaGetDevice(&dev_q));
+      CUDA_CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev_q));
+      if (optin < int(kSwiGLUQuant256Smem)) {
+        const int cols = plan.args.N_half;
+        if (branch_count > 0) {
+          __nv_bfloat16* tmp_fc1 = nullptr;
+          CUDA_CHECK(cudaMallocAsync(&tmp_fc1, std::size_t(rows) * fc1.rows * sizeof(__nv_bfloat16), stream));
+          multiply(x, fc1, tmp_fc1, stream);
+          for (int bi = 0; bi < branch_count; ++bi) {
+            if (branches[bi].rank > 0 && branches[bi].mid && branches[bi].up) {
+              dense_gemm(DenseGemm{.w = branches[bi].up, .x = branches[bi].mid, .y = tmp_fc1,
+                                   .m = rows, .n = fc1.rows, .k = branches[bi].rank,
+                                   .ab_type = CUDA_R_16BF, .cd_type = CUDA_R_16BF,
+                                   .compute = CUBLAS_COMPUTE_32F, .alpha = 1.f, .beta = 1.f},
+                         stream);
+            }
+          }
+          if (act_out) {
+            const std::size_t total = std::size_t(rows) * cols;
+            swiglu_to_plain_int4_kernel<<<blocks_for(total, 256), 256, 0, stream>>>(tmp_fc1, act_out, rows, cols);
+            CUDA_CHECK(cudaGetLastError());
+          }
+          Coded out = quantize(Input::swiglu, tmp_fc1, rows, cols, fc2, fc2_codes_mem, stream);
+          CUDA_CHECK(cudaFreeAsync(tmp_fc1, stream));
+          return out;
+        }
+        __nv_bfloat16* act_buf = act_out;
+        if (!act_buf) CUDA_CHECK(cudaMallocAsync(&act_buf, std::size_t(rows) * cols * sizeof(__nv_bfloat16), stream));
+        multiply_swiglu(x, fc1, act_buf, stream);
+        Coded out = quantize(Input::plain, act_buf, rows, cols, fc2, fc2_codes_mem, stream);
+        if (!act_out) CUDA_CHECK(cudaFreeAsync(act_buf, stream));
+        return out;
+      }
       auto launch = [&]<bool HasBr, bool EmitA>() {
         const int dev = configure_smem<gemm_swiglu_quant256_r32_kernel<HasBr, EmitA>>(int(kSwiGLUQuant256Smem));
         plan.args.n_serpentine = use_n_serpentine_swizzle(dev);
