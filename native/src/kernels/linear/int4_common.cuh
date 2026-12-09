@@ -820,7 +820,9 @@ inline constexpr int kThreads = 256;
 struct SmemMain {
   alignas(128) std::int8_t A[3][kBM * kBK];
   alignas(128) std::int8_t B_s8[2][kBN * kBK];
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   alignas(128) uint4 B_raw[2][kThreads];
+#endif
   alignas(128) __half sA[3][kBM];
   alignas(128) __half sB[3][kBN];
 };
@@ -907,6 +909,7 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
     cp_async_l2(sm.A[st] + a_sm0, q_x + wide_off(ar0, K, k_col), (vmask & 1u) != 0);
     cp_async_l2(sm.A[st] + a_sm0 + 4096, q_x + wide_off(ar1, K, k_col), (vmask & 2u) != 0);
   };
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   auto issue_b = [&](int kt) {
     const int b_r0 = tid >> 1, b_h = tid & 1;
     const int k_col = kt * 32 + b_h * 16;
@@ -916,6 +919,10 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
     cp_async_l2(&sm.B_raw[0][tid], q_w + wide_off(br0, K >> 1, k_col), (vmask & 4u) != 0);
     cp_async_l2(&sm.B_raw[1][tid], q_w + wide_off(br1, K >> 1, k_col), (vmask & 8u) != 0);
   };
+#else
+  // sm_75 port: no B_raw staging (64 KB smem cap); unpack_b_half loads raw int4 words straight from global.
+  auto issue_b = [&](int) {};
+#endif
   auto issue_scales = [&](int g, int sst) {
     if (tid < 16) {
       const int r = tid * 8;
@@ -928,9 +935,16 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
       cp_async_l2(&sm.sB[sst][r], w_scale + wide_off(g, w_scale_stride, pred ? gr : 0), pred);
     }
   };
-  auto unpack_b_half = [&](int half, std::int8_t* dstB) {
+  auto unpack_b_half = [&](int kt2, int half, std::int8_t* dstB) {
     const int bs8_0a = swizzle64_offset(tid >> 1, (tid & 1) * 2) + (half ? 8192 : 0);
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     const uint4 u = sm.B_raw[half][tid];
+#else
+    const int b_r0 = tid >> 1, b_h = tid & 1;
+    const int k_col = kt2 * 32 + b_h * 16;
+    const int brx = min(map_n_row<IsDualSwiGLU>(bn, N >> 1, b_r0 + (half ? 128 : 0)), N - 1);
+    const uint4 u = *reinterpret_cast<const uint4*>(q_w + wide_off(brx, K >> 1, k_col));
+#endif
     unpack_store_16(u.x, u.y, dstB + bs8_0a);
     unpack_store_16(u.z, u.w, dstB + (bs8_0a ^ 16));
   };
@@ -947,8 +961,8 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
   issue_b(0);
   cp_async_commit();
   cp_async_wait<0>();
-  unpack_b_half(0, sm.B_s8[0]);
-  unpack_b_half(1, sm.B_s8[0]);
+  unpack_b_half(0, 0, sm.B_s8[0]);
+  unpack_b_half(0, 1, sm.B_s8[0]);
   if ((K >> 6) > 1) issue_b(1);
   cp_async_commit();
   if ((K >> 6) > 1) issue_a(1, 1);
@@ -1028,7 +1042,7 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
           if (mh == 1) {
             ldmatrix_x4(fb[ni2][0], fb[ni2][1], fb[ni2][2], fb[ni2][3],
                         sm.B_s8[st_b] + (b_off0 ^ 32) + b_ni2_delta<IsDualSwiGLU>(ni2));
-            if (kt + 1 < (K >> 6) && (ni2 & 1) == 0) unpack_b_half(ni2 >> 1, sm.B_s8[st_b ^ 1]);
+            if (kt + 1 < (K >> 6) && (ni2 & 1) == 0) unpack_b_half(kt + 1, ni2 >> 1, sm.B_s8[st_b ^ 1]);
           }
         }
       }
@@ -1286,7 +1300,12 @@ __device__ __forceinline__ void store_epilogue_256(__nv_bfloat16* sC, const floa
             *reinterpret_cast<const uint4*>(sC + r * kLD + c);
     }
   } else {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     constexpr int kLD = kBN + 8;
+#else
+    // sm_75 port: drop bank padding to keep the epilogue tile inside the 64 KB smem cap.
+    constexpr int kLD = kBN;
+#endif
     const int warp_n = bn + wn * 64;
     const int lane = tid & 31;
     store_plain_smem<kLD, HasBias>(acc, bias, sC, wm * 64, warp_n, wn, gid, t4, N);

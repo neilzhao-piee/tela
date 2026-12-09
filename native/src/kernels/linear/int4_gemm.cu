@@ -27,7 +27,11 @@ struct SmemSvd {
 
 struct SmemEpilogue {
   // +8 BF16 row padding eliminates 4-way SMEM bank conflicts on both m16n8 bf162 stores and uint4 loads.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   alignas(128) __nv_bfloat16 plain[kBM * (kBN + 8)];
+#else
+  alignas(128) __nv_bfloat16 plain[kBM * kBN];
+#endif
 };
 
 union SmemUnion {
@@ -329,7 +333,11 @@ __global__ void __launch_bounds__(kThreads, 2)
         *reinterpret_cast<uint4*>(y + std::size_t(g_row) * n_out + g_col) = *reinterpret_cast<const uint4*>(sC + r * kLD + c);
     }
   } else {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     constexpr int kLD = kBN + 8;
+#else
+    constexpr int kLD = kBN;
+#endif
     __nv_bfloat16* sC = sm.epi.plain;
     store_plain_smem<kLD, HasBias>(acc, bias, sC, wm * 64, bn + wn * 64, wn, gid, t4, N);
     __syncthreads();

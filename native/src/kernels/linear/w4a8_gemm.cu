@@ -14,7 +14,11 @@ struct SmemSvd {
 };
 
 struct SmemEpilogue {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   alignas(128) __nv_bfloat16 buf[kBM * (kBN + 8)];
+#else
+  alignas(128) __nv_bfloat16 buf[kBM * kBN];
+#endif
 };
 
 union SmemUnion {
@@ -24,7 +28,11 @@ union SmemUnion {
 };
 
 constexpr std::size_t kSmemBytes = sizeof(SmemUnion);
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 static_assert(kSmemBytes == 67840 && kSmemBytes <= 101376);
+#else
+static_assert(kSmemBytes <= 65536);
+#endif
 
 struct GemmArgs {
   const std::int8_t* q_x;
