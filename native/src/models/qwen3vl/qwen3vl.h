@@ -120,6 +120,7 @@ struct Host {
   LayerTable store;
   std::vector<std::shared_ptr<const os::MappedFile>> mapped_files;
   std::unique_ptr<Pinned> region;
+  std::unique_ptr<os::MappedFile> w4_mapped;
   Pieces pieces;
   WeightPrecision precision = WeightPrecision::int8;
   int vision_piece_count = vision_pieces;

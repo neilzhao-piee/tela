@@ -5,11 +5,27 @@
 #include "lora/lora.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <stdexcept>
 
 namespace h3::nn {
 namespace {
+
+bool device_has_100kb_smem() {
+  static std::atomic<int> cached[16]{};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return false;
+  if (dev >= 0 && dev < 16) {
+    const int hit = cached[dev].load(std::memory_order_relaxed);
+    if (hit != 0) return hit > 0;
+  }
+  int optin = 0;
+  if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) return false;
+  const bool ok = optin >= 99840;
+  if (dev >= 0 && dev < 16) cached[dev].store(ok ? 1 : -1, std::memory_order_relaxed);
+  return ok;
+}
 
 int next_chunk_rows(int r0, int end_row, int base_chunk, int fused_step, const MlpHooks& hooks) noexcept {
   const int rem = end_row - r0;
@@ -73,7 +89,10 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
   const bool sq_format_ok = swiglu_shape_ok && fc1.format == linear::Format::int4 &&
                             fc1.w.group_size == fc2.w.group_size && fc2.w.lora_down != nullptr &&
                             fc1.w.bias == nullptr;
-  const bool sq_capable = sq_int8 || (sq_format_ok && ((sq_128 && !fc1.has_branch()) || (sq_256 && branch_fusable(fc1.branch))));
+  // sm_75 port: fused swiglu kernels need ~100 KB opt-in shared memory; Turing has 64 KB.
+  const bool sq_capable = device_has_100kb_smem() &&
+                          (sq_int8 || (sq_format_ok && ((sq_128 && !fc1.has_branch()) ||
+                                                        (sq_256 && branch_fusable(fc1.branch)))));
   const bool sq_fusable = sq_capable && !c.tap.active() && (sq_int8 || sq_256 || !fc2.has_branch());
   const bool nvfp4_br_swiglu =
       swiglu_shape_ok && fc1.format == linear::Format::nvfp4 && branch_fusable(fc1.branch);
