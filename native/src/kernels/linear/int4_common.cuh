@@ -736,10 +736,18 @@ __device__ __noinline__ void quantize_and_lora_down_256(std::uint8_t* smem_raw, 
     const int idx = tid + i * 256, r = idx >> 4, c = (idx & 15) << 3;
     const std::uint32_t a0 = static_cast<std::uint32_t>(__cvta_generic_to_shared(&sL0[swz_bf16_128(r, c)]));
     const std::uint32_t a1 = static_cast<std::uint32_t>(__cvta_generic_to_shared(&sL1[swz_bf16_128(r, c)]));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" ::"r"(a0),
                  "l"(fc2_lora_down + std::size_t(r) * N_half + bn_grp + c));
     asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" ::"r"(a1),
                  "l"(fc2_lora_down + std::size_t(r) * N_half + bn_grp + 128 + c));
+#else
+    // sm_75 port: synchronous fallback for the unguarded cp.async pair.
+    const uint4 v0 = *reinterpret_cast<const uint4*>(fc2_lora_down + std::size_t(r) * N_half + bn_grp + c);
+    const uint4 v1 = *reinterpret_cast<const uint4*>(fc2_lora_down + std::size_t(r) * N_half + bn_grp + 128 + c);
+    asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n" ::"r"(a0), "r"(v0.x), "r"(v0.y), "r"(v0.z), "r"(v0.w) : "memory");
+    asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n" ::"r"(a1), "r"(v1.x), "r"(v1.y), "r"(v1.z), "r"(v1.w) : "memory");
+#endif
   }
   cp_async_commit();
 
