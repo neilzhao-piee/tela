@@ -479,7 +479,6 @@ __global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, 
       if (col <= i) m[factor_tri(i, col)] *= inv_count;
     }
   }
-  }
   __syncthreads();
   if (threadIdx.x == 0) {
     float trace = 0.f;
