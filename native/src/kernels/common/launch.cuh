@@ -21,7 +21,13 @@ inline int configure_smem(int dyn_bytes) {
                                       cudaSharedmemCarveoutMaxShared));
     }
     if (dyn_bytes > 0) {
-      CUDA_CHECK(cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dyn_bytes));
+      if (const auto err = cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dyn_bytes); err != cudaSuccess) {
+        int optin = 0;
+        cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        throw std::runtime_error(std::string("cudaFuncSetAttribute(MaxDynamicSharedMemorySize, ") + std::to_string(dyn_bytes) +
+                                 " B) failed for " + __PRETTY_FUNCTION__ + " on dev " + std::to_string(dev) +
+                                 " (opt-in max " + std::to_string(optin) + " B): " + cudaGetErrorString(err));
+      }
     }
     if (dev >= 0 && dev < 64) {
       int prev = configured_bytes[dev].load(std::memory_order_relaxed);
