@@ -17,8 +17,14 @@ __global__ void swiglu_to_plain_kernel(const __nv_bfloat16* __restrict__ fc1_out
 constexpr int kRank32 = 32;
 constexpr std::size_t kSwiGLUBaseSmem = sizeof(SmemMain) + kBM * 128 * sizeof(__nv_bfloat16) + kBM * sizeof(__half);
 constexpr std::size_t kSwiGLUSmem = kSwiGLUBaseSmem + 128;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 static_assert(sizeof(SmemMain) == 67840 && sizeof(SwiGLUBranch) * kMaxSwiGLUBranches <= 128 &&
               kSwiGLUSmem == 100992 && kSwiGLUSmem <= 101376);
+#else
+// sm_75 port: SmemMain is the 64 KB-fit variant (no B_raw); the fused kernel needs ~99 KB and is
+// never launched below sm_80 (gated by device_has_100kb_smem in nn/mlp.cpp). Compile-shape check only.
+static_assert(sizeof(SmemMain) == 59648 && sizeof(SwiGLUBranch) * kMaxSwiGLUBranches <= 128);
+#endif
 
 template <bool HasBranch, bool EmitAct>
 __global__ void __launch_bounds__(kThreads, 1) swiglu_quant256_r32_kernel(SwiGLUQuantArgs<std::int8_t> a) {
