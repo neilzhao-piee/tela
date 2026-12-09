@@ -15,16 +15,13 @@ __global__ void swiglu_to_plain_kernel(const __nv_bfloat16* __restrict__ fc1_out
 }
 
 constexpr int kRank32 = 32;
-constexpr std::size_t kSwiGLUBaseSmem = sizeof(SmemMain) + kBM * 128 * sizeof(__nv_bfloat16) + kBM * sizeof(__half);
+constexpr std::size_t kSwiGLUBaseSmem = sizeof(SmemMain80) + kBM * 128 * sizeof(__nv_bfloat16) + kBM * sizeof(__half);
 constexpr std::size_t kSwiGLUSmem = kSwiGLUBaseSmem + 128;
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-static_assert(sizeof(SmemMain) == 67840 && sizeof(SwiGLUBranch) * kMaxSwiGLUBranches <= 128 &&
+// sm_75 port: SmemMain (no B_raw) fits the 64 KB cap; this fused kernel needs ~99 KB and is never
+// launched below sm_80 (guarded by device_has_100kb_smem in nn/mlp.cpp and by the opt-in check below).
+static_assert(sizeof(SmemMain) == 59648 && sizeof(SmemMain80) == 67840 &&
+              sizeof(SwiGLUBranch) * kMaxSwiGLUBranches <= 128 &&
               kSwiGLUSmem == 100992 && kSwiGLUSmem <= 101376);
-#else
-// sm_75 port: SmemMain is the 64 KB-fit variant (no B_raw); the fused kernel needs ~99 KB and is
-// never launched below sm_80 (gated by device_has_100kb_smem in nn/mlp.cpp). Compile-shape check only.
-static_assert(sizeof(SmemMain) == 59648 && sizeof(SwiGLUBranch) * kMaxSwiGLUBranches <= 128);
-#endif
 
 template <bool HasBranch, bool EmitAct>
 __global__ void __launch_bounds__(kThreads, 1) swiglu_quant256_r32_kernel(SwiGLUQuantArgs<std::int8_t> a) {
@@ -43,7 +40,13 @@ __global__ void __launch_bounds__(kThreads, 1) swiglu_quant256_r32_kernel(SwiGLU
   map_cta(blockIdx.x, (a.M + kBM - 1) / kBM, a.N_half / 256, a.n_serpentine, tm, tg);
   const std::uint32_t tm_tg = (static_cast<std::uint32_t>(tm) << 16) | static_cast<std::uint32_t>(tg);
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  auto& main = *reinterpret_cast<SmemMain80*>(smem_raw);
+  constexpr std::size_t kMainBytes = sizeof(SmemMain80);
+#else
   auto& main = *reinterpret_cast<SmemMain*>(smem_raw);
+  constexpr std::size_t kMainBytes = sizeof(SmemMain);
+#endif
 
 #pragma unroll 1
   for (int sub_out = 0; sub_out < 2; ++sub_out) {
@@ -65,14 +68,14 @@ __global__ void __launch_bounds__(kThreads, 1) swiglu_quant256_r32_kernel(SwiGLU
     }
 
     const auto [tid, warp, lane, wm, wn, gid, t4] = warp_coord<2>();
-    auto* sX_dst = reinterpret_cast<__nv_bfloat16*>(smem_raw + (sub_out == 0 ? sizeof(SmemMain) : 0));
+    auto* sX_dst = reinterpret_cast<__nv_bfloat16*>(smem_raw + (sub_out == 0 ? kMainBytes : 0));
     store_swiglu_smem<128, true>(acc, sX_dst, wm, wn, gid, t4);
     __syncthreads();
   }
 
   const int bm = static_cast<int>(tm_tg >> 16) * kBM;
   const int tg_out = static_cast<int>(tm_tg & 0xffffu);
-  quantize_and_lora_down_256<false, EmitAct>(smem_raw, sizeof(SmemMain), a.fc2_smooth, a.fc2_lora_down, a.fc2_codes,
+  quantize_and_lora_down_256<false, EmitAct>(smem_raw, kMainBytes, a.fc2_smooth, a.fc2_lora_down, a.fc2_codes,
                                              a.fc2_s_x, a.fc2_lora_t_f32, a.act_out, a.M, a.N_half, a.fc2_s_stride, bm,
                                              tg_out * 256, tg_out);
 }

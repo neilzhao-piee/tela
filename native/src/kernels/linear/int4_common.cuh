@@ -820,11 +820,14 @@ inline constexpr int kThreads = 256;
 struct SmemMain {
   alignas(128) std::int8_t A[3][kBM * kBK];
   alignas(128) std::int8_t B_s8[2][kBN * kBK];
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-  alignas(128) uint4 B_raw[2][kThreads];
-#endif
   alignas(128) __half sA[3][kBM];
   alignas(128) __half sB[3][kBN];
+};
+
+// sm_75 port: B_raw staging only fits above the 64 KB opt-in cap; keep it in a derived
+// layout chosen by the device pass, while the host sizes launches per device capability.
+struct SmemMain80 : SmemMain {
+  alignas(128) uint4 B_raw[2][kThreads];
 };
 
 __device__ __forceinline__ void cp_async_l2(void* smem_ptr, const void* gmem_ptr, bool pred) {
@@ -884,8 +887,8 @@ __device__ __forceinline__ constexpr int b_ni2_delta(int ni2) {
   else return ni2 * 1024;
 }
 
-template <bool IsDualSwiGLU, int GroupSize>
-__device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_x, const __half* s_x,
+template <bool IsDualSwiGLU, int GroupSize, class SmT>
+__device__ __forceinline__ void run_mainloop(SmT& sm, const std::int8_t* q_x, const __half* s_x,
                                              const std::uint8_t* q_w, const __half* w_scale, int M, int N, int K,
                                              int s_x_stride, int w_scale_stride, int bm, int bn, float (&acc)[4][8][4]) {
   static_assert(GroupSize == 64 || GroupSize == 128 || GroupSize == 256);

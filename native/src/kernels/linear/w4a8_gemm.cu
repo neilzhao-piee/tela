@@ -14,11 +14,11 @@ struct SmemSvd {
 };
 
 struct SmemEpilogue {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-  alignas(128) __nv_bfloat16 buf[kBM * (kBN + 8)];
-#else
   alignas(128) __nv_bfloat16 buf[kBM * kBN];
-#endif
+};
+
+struct SmemEpilogue80 {
+  alignas(128) __nv_bfloat16 buf[kBM * (kBN + 8)];
 };
 
 union SmemUnion {
@@ -27,12 +27,16 @@ union SmemUnion {
   SmemEpilogue epi;
 };
 
+union SmemUnion80 {
+  SmemMain80 main;
+  SmemSvd svd;
+  SmemEpilogue80 epi;
+};
+
 constexpr std::size_t kSmemBytes = sizeof(SmemUnion);
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-static_assert(kSmemBytes == 67840 && kSmemBytes <= 101376);
-#else
+constexpr std::size_t kSmemBytes80 = sizeof(SmemUnion80);
 static_assert(kSmemBytes <= 65536);
-#endif
+static_assert(kSmemBytes80 == 67840 && kSmemBytes80 <= 101376);
 
 struct GemmArgs {
   const std::int8_t* q_x;
@@ -109,7 +113,11 @@ template <EpilogueKind Epilogue, int GroupSize, bool HasBias = false>
 __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(GemmArgs a) {
   constexpr bool kDual = (Epilogue == EpilogueKind::DualSwiGLU);
   extern __shared__ std::uint8_t smem_raw[];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  SmemUnion80& sm = *reinterpret_cast<SmemUnion80*>(smem_raw);
+#else
   SmemUnion& sm = *reinterpret_cast<SmemUnion*>(smem_raw);
+#endif
 
   const int n_half = a.N >> 1;
   const int n_tiles = kDual ? ((n_half + 127) / 128) : ((a.N + kBN - 1) / kBN);
@@ -137,7 +145,9 @@ __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(GemmArgs a) {
 
 template <EpilogueKind Epilogue, int GroupSize, bool HasBias>
 void dispatch_impl(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream) {
-  const int dev = configure_smem<gemm_kernel<Epilogue, GroupSize, HasBias>>(int(kSmemBytes));
+  // sm_75 port: launch the 64 KB layout below sm_80; both layouts share the main-loop field order.
+  const int smem_bytes = kernels::device_cc() >= 800 ? int(kSmemBytes80) : int(kSmemBytes);
+  const int dev = configure_smem<gemm_kernel<Epilogue, GroupSize, HasBias>>(smem_bytes);
   const int m_tiles = (x.rows + kBM - 1) / kBM;
   const int n_tiles =
       (Epilogue == EpilogueKind::DualSwiGLU) ? (((w.rows / 2) + 127) / 128) : ((w.rows + kBN - 1) / kBN);
@@ -147,7 +157,7 @@ void dispatch_impl(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate,
   GemmArgs args{static_cast<const std::int8_t*>(x.codes), x.group_scale, x.lora_t,
                 static_cast<const std::uint8_t*>(w.codes), w.w_scale, w.lora_up, w.bias, y, gate,
                 x.rows, w.rows, w.cols, x.scale_stride, w.scale_stride > 0 ? w.scale_stride : w.rows, w.rank, use_n_serpentine_swizzle(dev)};
-  gemm_kernel<Epilogue, GroupSize, HasBias><<<grid, kThreads, kSmemBytes, stream>>>(args);
+  gemm_kernel<Epilogue, GroupSize, HasBias><<<grid, kThreads, smem_bytes, stream>>>(args);
   CUDA_CHECK(cudaGetLastError());
 }
 
